@@ -4,15 +4,18 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+  pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -26,7 +29,7 @@ jobs:
       - name: Prepare Android project
         run: |
           flutter create --platforms=android --org com.explapp .
-          rm -rf test
+
 
           python3 - <<'PY'
           from pathlib import Path
@@ -61,6 +64,7 @@ jobs:
           import android.content.pm.PackageManager
           import android.media.MediaRecorder
           import android.os.Build
+          import java.io.File
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
@@ -68,6 +72,7 @@ jobs:
           class MainActivity: FlutterActivity() {
               private val channelName = "badr.audio/recorder"
               private var recorder: MediaRecorder? = null
+              private var pendingPath: String? = null
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
@@ -86,7 +91,7 @@ jobs:
                           }
                           "start" -> {
                               val path = call.argument<String>("path")
-                              if (path == null) {
+                              if (path == null || !isPendingTake(path)) {
                                   result.success(false)
                                   return@setMethodCallHandler
                               }
@@ -98,7 +103,8 @@ jobs:
                                   return@setMethodCallHandler
                               }
                               try {
-                                  try { recorder?.release() } catch (_: Exception) {}
+                                  finishTake(save = false)
+                                  pendingPath = path
                                   recorder = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
                                   recorder?.apply {
                                       setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -112,20 +118,56 @@ jobs:
                                   }
                                   result.success(true)
                               } catch (_: Exception) {
-                                  try { recorder?.release() } catch (_: Exception) {}
-                                  recorder = null
+                                  finishTake(save = false)
                                   result.success(false)
                               }
                           }
-                          "stop" -> {
-                              try { recorder?.stop() } catch (_: Exception) {}
-                              try { recorder?.release() } catch (_: Exception) {}
-                              recorder = null
+                          "stop" -> result.success(finishTake(save = true))
+                          "cancel" -> {
+                              finishTake(save = false)
                               result.success(true)
                           }
                           else -> result.notImplemented()
                       }
                   }
+              }
+
+              private fun isPendingTake(path: String): Boolean = try {
+                  val file = File(path).canonicalFile
+                  val root = File(applicationInfo.dataDir).canonicalPath + File.separator
+                  file.path.startsWith(root) && file.name.startsWith("badr_voice_") &&
+                      file.name.endsWith(".m4a.pending")
+              } catch (_: Exception) {
+                  false
+              }
+
+              private fun finishTake(save: Boolean): Boolean {
+                  val active = recorder
+                  val path = pendingPath
+                  recorder = null
+                  pendingPath = null
+                  var saved = false
+                  if (active != null) {
+                      try {
+                          active.stop()
+                          saved = save && path != null && File(path).length() > 0L
+                      } catch (_: Exception) {}
+                      try { active.release() } catch (_: Exception) {}
+                  }
+                  if (!saved && path != null) {
+                      try { File(path).delete() } catch (_: Exception) {}
+                  }
+                  return saved
+              }
+
+              override fun onStop() {
+                  finishTake(save = false)
+                  super.onStop()
+              }
+
+              override fun onDestroy() {
+                  finishTake(save = false)
+                  super.onDestroy()
               }
 
               private fun hasRecordPermission(): Boolean {
@@ -144,13 +186,39 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
+      - name: Test recording behavior
+        run: flutter test
+
       - name: Build release APK
         run: flutter build apk --release --no-tree-shake-icons
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: badr-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: badr-apk
+          path: build-output
 
       - name: Copy APK
         run: |
           mkdir -p apk
-          cp build/app/outputs/flutter-apk/app-release.apk apk/badr.apk
+          cp build-output/app-release.apk apk/badr.apk
           cat > DOWNLOAD_APK.md <<'EOF'
           # عالم بدر APK
 
@@ -159,8 +227,12 @@ jobs:
 
       - name: Commit APK
         run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "github-actions@github.com"
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
           git add apk/badr.apk DOWNLOAD_APK.md
-          git commit -m "Update Badr APK" || echo "No changes"
-          git push
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Update Badr APK"
+            git push origin "HEAD:${GITHUB_REF}"
+          fi

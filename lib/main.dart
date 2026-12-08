@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -7,6 +8,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'pronunciation.dart';
+import 'recording_session.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -225,7 +229,7 @@ class BadrShell extends StatefulWidget {
   State<BadrShell> createState() => _BadrShellState();
 }
 
-class _BadrShellState extends State<BadrShell> {
+class _BadrShellState extends State<BadrShell> with WidgetsBindingObserver {
   static const recorder = MethodChannel('badr.audio/recorder');
   final FlutterTts tts = FlutterTts();
   final AudioPlayer player = AudioPlayer();
@@ -235,12 +239,20 @@ class _BadrShellState extends State<BadrShell> {
   int games = 0;
   final Set<String> learned = {};
   final Set<String> recorded = {};
-  bool recording = false;
-  String? recordingId;
+  final recordingPhase = ValueNotifier(RecordingPhase.idle);
+  late final RecordingSession recordingSession;
+  int speechGeneration = 0;
+  bool closing = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    recordingSession = RecordingSession(
+      (method, path) async =>
+          await recorder.invokeMethod<bool>(method, path == null ? null : {'path': path}) ?? false,
+      onChanged: (phase) { if (!closing) recordingPhase.value = phase; },
+    );
     _load();
     _prepareVoice();
   }
@@ -275,82 +287,111 @@ class _BadrShellState extends State<BadrShell> {
     return '${dir.path}/badr_voice_$id.m4a';
   }
 
-  Future<void> speakArabic(LearnItem item) async {
-    await tts.stop();
-    await player.stop();
-    final path = await _recordPath(item.id);
-    if (File(path).existsSync()) {
-      await player.play(DeviceFileSource(path));
-      return;
+  Future<void> _quiet() async {
+    ++speechGeneration;
+    try { await tts.stop(); } catch (_) {}
+    try { await player.stop(); } catch (_) {}
+  }
+
+  Future<void> _say(String text, {required bool arabic, String? id}) async {
+    if (recordingSession.phase != RecordingPhase.idle) return;
+    final generation = ++speechGeneration;
+    bool current() => mounted && !closing && generation == speechGeneration;
+    try {
+      await tts.stop();
+      if (!current()) return;
+      await player.stop();
+      if (!current()) return;
+      if (id != null) {
+        final path = await _recordPath(id);
+        if (!current()) return;
+        if (await File(path).exists()) {
+          if (current()) {
+            try { await player.play(DeviceFileSource(path)); return; } catch (_) {}
+          }
+        }
+      }
+      if (!current()) return;
+      final played = await playBadrTts(
+        text,
+        arabic: arabic,
+        current: current,
+        invoke: (method, argument) async => switch (method) {
+          'setLanguage' => await tts.setLanguage(argument as String),
+          'setSpeechRate' => await tts.setSpeechRate(argument as double),
+          'speak' => await tts.speak(argument as String),
+          _ => null,
+        },
+      );
+      if (!played && current()) _message('نطق هذه اللغة غير متاح على الجهاز');
+    } catch (_) {
+      if (current()) _message('تعذر تشغيل الصوت');
     }
-    await tts.setLanguage('ar-JO');
-    await tts.setSpeechRate(0.52);
-    await tts.speak('${item.ar}. ${item.hint}');
   }
 
-  Future<void> speakEnglish(LearnItem item) async {
-    await tts.stop();
-    await player.stop();
-    await tts.setLanguage('en-US');
-    await tts.setSpeechRate(0.42);
-    await tts.speak(item.en);
-  }
+  Future<void> speakArabic(LearnItem item) =>
+      _say(badrArabicLesson(item.id, item.ar, item.hint), arabic: true, id: item.id);
 
-  Future<void> sayText(String text) async {
-    await tts.stop();
-    await player.stop();
-    await tts.setLanguage('ar-JO');
-    await tts.setSpeechRate(0.52);
-    await tts.speak(text);
-  }
+  Future<void> speakQuizWord(LearnItem item) =>
+      _say(badrArabicWord(item.id, item.ar), arabic: true, id: item.id);
+
+  Future<void> speakEnglish(LearnItem item) => _say(item.en, arabic: false);
+
+  Future<void> sayText(String text) => _say(text, arabic: true);
 
   Future<void> startRecording(LearnItem item) async {
+    if (recordingSession.phase != RecordingPhase.idle) return;
     try {
-      final allowed = await recorder.invokeMethod<bool>('ensurePermission') ?? false;
-      if (!allowed) {
-        _message('اسمح للميكروفون ثم اضغط التسجيل مرة أخرى');
-        return;
+      final started = await recordingSession.begin(
+        item.id,
+        () async => File(await _recordPath(item.id)),
+        prepare: _quiet,
+      );
+      if (!mounted || closing) return;
+      if (started) {
+        unawaited(HapticFeedback.mediumImpact());
+      } else if (ModalRoute.of(context)?.isCurrent == false) {
+        _message('تعذر بدء التسجيل. تأكد من إذن الميكروفون ثم حاول مرة أخرى.');
       }
-      final path = await _recordPath(item.id);
-      await tts.stop();
-      await player.stop();
-      final ok = await recorder.invokeMethod<bool>('start', {'path': path}) ?? false;
-      if (!ok) {
-        _message('تعذر بدء التسجيل');
-        return;
-      }
-      HapticFeedback.mediumImpact();
-      setState(() {
-        recording = true;
-        recordingId = item.id;
-      });
-      _message('بدأ التسجيل: قل ${item.ar} بوضوح');
     } catch (_) {
       _message('تعذر تشغيل التسجيل على هذا الجهاز');
     }
   }
 
   Future<void> stopRecording(LearnItem item) async {
+    if (recordingSession.phase != RecordingPhase.recording || recordingSession.itemId != item.id) return;
+    final generation = speechGeneration;
     try {
-      await recorder.invokeMethod('stop');
-      final path = await _recordPath(item.id);
+      final saved = await recordingSession.finish(item.id);
+      if (!mounted || closing) return;
+      if (!saved) {
+        if (generation == speechGeneration) _message('لم يُحفظ التسجيل. حاول مرة أخرى وتكلّم قبل إيقافه.');
+        return;
+      }
       setState(() {
-        recording = false;
-        recordingId = null;
         recorded.add(item.id);
         stars += 2;
       });
       await _save();
+      if (!mounted || closing || generation != speechGeneration) return;
       _message('تم حفظ صوتك ⭐');
-      if (File(path).existsSync()) {
-        await player.play(DeviceFileSource(path));
-      }
+      await speakArabic(item);
     } catch (_) {
-      setState(() {
-        recording = false;
-        recordingId = null;
-      });
       _message('تعذر حفظ التسجيل');
+    }
+  }
+
+  void leaveItem(LearnItem item) {
+    if (closing) return;
+    unawaited(_quiet());
+    if (recordingSession.itemId == item.id) unawaited(recordingSession.cancel());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      unawaited(_quiet());
+      unawaited(recordingSession.cancel());
     }
   }
 
@@ -371,15 +412,16 @@ class _BadrShellState extends State<BadrShell> {
   }
 
   Future<void> resetProgress() async {
+    await recordingSession.cancel();
+    await _quiet();
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    if (!mounted) return;
     setState(() {
       stars = 0;
       games = 0;
       learned.clear();
       recorded.clear();
-      recording = false;
-      recordingId = null;
       tab = 0;
     });
     _message('تم تصفير التقدم فقط');
@@ -394,8 +436,13 @@ class _BadrShellState extends State<BadrShell> {
 
   @override
   void dispose() {
-    tts.stop();
-    player.dispose();
+    closing = true;
+    WidgetsBinding.instance.removeObserver(this);
+    ++speechGeneration;
+    unawaited(recordingSession.cancel());
+    unawaited(tts.stop());
+    unawaited(player.dispose());
+    recordingPhase.dispose();
     super.dispose();
   }
 
@@ -406,15 +453,15 @@ class _BadrShellState extends State<BadrShell> {
       WorldsPage(
         learned: learned,
         recorded: recorded,
-        recording: recording,
-        recordingId: recordingId,
+        recordingPhase: recordingPhase,
+        onLeave: leaveItem,
         onArabic: speakArabic,
         onEnglish: speakEnglish,
         onRecord: startRecording,
         onStop: stopRecording,
         onLearned: markLearned,
       ),
-      GamesPage(onWin: winGame, sayText: sayText),
+      GamesPage(onWin: winGame, sayWord: speakQuizWord),
       StoriesPage(sayText: sayText),
       ProgressPage(
         stars: stars,
@@ -439,7 +486,11 @@ class _BadrShellState extends State<BadrShell> {
         child: NavigationBar(
           height: 76,
           selectedIndex: tab,
-          onDestinationSelected: (value) => setState(() => tab = value),
+          onDestinationSelected: (value) {
+            if (value == tab) return;
+            unawaited(_quiet());
+            setState(() => tab = value);
+          },
           destinations: const [
             NavigationDestination(icon: Text('🏰', style: TextStyle(fontSize: 24)), label: 'الرئيسية'),
             NavigationDestination(icon: Text('🗺️', style: TextStyle(fontSize: 24)), label: 'العوالم'),
@@ -496,11 +547,11 @@ class HomePage extends StatelessWidget {
       children: [
         Row(
           children: [
-            StatPill('⭐ $stars'),
+            StatPill('⭐ ${badrDigits(stars)}'),
             const SizedBox(width: 8),
-            StatPill('📚 $learned'),
+            StatPill('📚 ${badrDigits(learned)}'),
             const SizedBox(width: 8),
-            StatPill('🎙️ $recorded'),
+            StatPill('🎙️ ${badrDigits(recorded)}'),
           ],
         ),
         const SizedBox(height: 14),
@@ -563,8 +614,8 @@ class HeroCastle extends StatelessWidget {
 class WorldsPage extends StatelessWidget {
   final Set<String> learned;
   final Set<String> recorded;
-  final bool recording;
-  final String? recordingId;
+  final ValueNotifier<RecordingPhase> recordingPhase;
+  final void Function(LearnItem) onLeave;
   final Future<void> Function(LearnItem) onArabic;
   final Future<void> Function(LearnItem) onEnglish;
   final Future<void> Function(LearnItem) onRecord;
@@ -575,8 +626,8 @@ class WorldsPage extends StatelessWidget {
     super.key,
     required this.learned,
     required this.recorded,
-    required this.recording,
-    required this.recordingId,
+    required this.recordingPhase,
+    required this.onLeave,
     required this.onArabic,
     required this.onEnglish,
     required this.onRecord,
@@ -601,8 +652,8 @@ class WorldsPage extends StatelessWidget {
                     world: world,
                     learned: learned,
                     recorded: recorded,
-                    recording: recording,
-                    recordingId: recordingId,
+                    recordingPhase: recordingPhase,
+                    onLeave: onLeave,
                     onArabic: onArabic,
                     onEnglish: onEnglish,
                     onRecord: onRecord,
@@ -624,8 +675,8 @@ class WorldDetailsPage extends StatelessWidget {
   final LearnWorld world;
   final Set<String> learned;
   final Set<String> recorded;
-  final bool recording;
-  final String? recordingId;
+  final ValueNotifier<RecordingPhase> recordingPhase;
+  final void Function(LearnItem) onLeave;
   final Future<void> Function(LearnItem) onArabic;
   final Future<void> Function(LearnItem) onEnglish;
   final Future<void> Function(LearnItem) onRecord;
@@ -637,8 +688,8 @@ class WorldDetailsPage extends StatelessWidget {
     required this.world,
     required this.learned,
     required this.recorded,
-    required this.recording,
-    required this.recordingId,
+    required this.recordingPhase,
+    required this.onLeave,
     required this.onArabic,
     required this.onEnglish,
     required this.onRecord,
@@ -705,13 +756,15 @@ class WorldDetailsPage extends StatelessWidget {
                         builder: (_) => ItemPage(
                           item: item,
                           color: world.color,
-                          recorded: recorded.contains(item.id),
+                          recordedItems: recorded,
                           learned: learned.contains(item.id),
                           onArabic: onArabic,
                           onEnglish: onEnglish,
                           onRecord: onRecord,
                           onStop: onStop,
                           onLearned: onLearned,
+                          recordingPhase: recordingPhase,
+                          onLeave: onLeave,
                         ),
                       ),
                     ),
@@ -726,11 +779,13 @@ class WorldDetailsPage extends StatelessWidget {
   }
 }
 
-class ItemPage extends StatelessWidget {
+class ItemPage extends StatefulWidget {
   final LearnItem item;
   final Color color;
-  final bool recorded;
+  final Set<String> recordedItems;
   final bool learned;
+  final ValueNotifier<RecordingPhase> recordingPhase;
+  final void Function(LearnItem) onLeave;
   final Future<void> Function(LearnItem) onArabic;
   final Future<void> Function(LearnItem) onEnglish;
   final Future<void> Function(LearnItem) onRecord;
@@ -741,24 +796,50 @@ class ItemPage extends StatelessWidget {
     super.key,
     required this.item,
     required this.color,
-    required this.recorded,
+    required this.recordedItems,
     required this.learned,
     required this.onArabic,
     required this.onEnglish,
     required this.onRecord,
     required this.onStop,
     required this.onLearned,
+    required this.recordingPhase,
+    required this.onLeave,
   });
 
   @override
+  State<ItemPage> createState() => _ItemPageState();
+}
+
+class _ItemPageState extends State<ItemPage> {
+  @override
+  void dispose() {
+    final item = widget.item;
+    final onLeave = widget.onLeave;
+    scheduleMicrotask(() => onLeave(item));
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final item = widget.item;
+    final color = widget.color;
+    return ValueListenableBuilder(
+      valueListenable: widget.recordingPhase,
+      builder: (context, phase, child) => _buildLesson(context, item, color, phase),
+    );
+  }
+
+  Widget _buildLesson(BuildContext context, LearnItem item, Color color, RecordingPhase phase) {
+    final busy = phase != RecordingPhase.idle;
     return Scaffold(
+      bottomNavigationBar: busy ? _recordingBar(item, phase) : null,
       body: BadrBackground(
         child: SafeArea(
           child: ListView(
             padding: const EdgeInsets.fromLTRB(14, 14, 14, 28),
             children: [
-              Row(children: [RoundButton(text: 'رجوع', icon: '↩️', onTap: () => Navigator.pop(context)), const Spacer(), StatPill(recorded ? '🎙️ صوت محفوظ' : '🔊 نطق الجهاز')]),
+              Row(children: [RoundButton(text: 'رجوع', icon: '↩️', onTap: () => Navigator.pop(context)), const Spacer(), Flexible(child: StatPill(widget.recordedItems.contains(item.id) ? '🎙️ صوت محفوظ' : '🔊 نطق الجهاز'))]),
               const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.all(18),
@@ -791,11 +872,16 @@ class ItemPage extends StatelessWidget {
                       runSpacing: 10,
                       alignment: WrapAlignment.center,
                       children: [
-                        BigAction(text: 'نطق عربي', icon: '🔊', color: const Color(0xff16a34a), onTap: () => onArabic(item)),
-                        BigAction(text: 'English', icon: '🇬🇧', color: const Color(0xff0284c7), onTap: () => onEnglish(item)),
-                        BigAction(text: 'تسجيل صوتي', icon: '🎙️', color: const Color(0xffec4899), onTap: () => onRecord(item)),
-                        BigAction(text: 'إيقاف وحفظ', icon: '⏹️', color: const Color(0xfff97316), onTap: () => onStop(item)),
-                        BigAction(text: learned ? 'تم التعلم' : 'تعلمت', icon: learned ? '✅' : '⭐', color: const Color(0xffeab308), onTap: () => onLearned(item)),
+                        BigAction(text: 'نطق عربي', icon: '🔊', color: const Color(0xff16a34a), onTap: busy ? null : () => widget.onArabic(item)),
+                        BigAction(text: 'English', icon: '🇬🇧', color: const Color(0xff0284c7), onTap: busy ? null : () => widget.onEnglish(item)),
+                        if (!busy)
+                          BigAction(
+                            text: 'تسجيل صوتي',
+                            icon: '🎙️',
+                            color: const Color(0xffa72966),
+                            onTap: () => widget.onRecord(item),
+                          ),
+                        BigAction(text: widget.learned ? 'تم التعلم' : 'تعلمت', icon: widget.learned ? '✅' : '⭐', color: const Color(0xffeab308), onTap: () => widget.onLearned(item)),
                       ],
                     ),
                   ],
@@ -813,13 +899,41 @@ class ItemPage extends StatelessWidget {
       ),
     );
   }
+  Widget _recordingBar(LearnItem item, RecordingPhase phase) {
+    final label = switch (phase) {
+      RecordingPhase.idle => 'تسجيل صوتي',
+      RecordingPhase.starting => 'جارٍ فتح الميكروفون…',
+      RecordingPhase.recording => 'إيقاف وحفظ',
+      RecordingPhase.saving => 'جارٍ حفظ التسجيل…',
+      RecordingPhase.cancelling => 'جارٍ إلغاء التسجيل…',
+    };
+    return Material(
+      color: const Color(0xfffff9ec),
+      child: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+        child: Semantics(
+          liveRegion: true,
+          child: BigAction(
+            text: label,
+            icon: phase == RecordingPhase.recording ? '⏹️' : '🎙️',
+            color: const Color(0xffa72966),
+            onTap: phase == RecordingPhase.recording ? () async {
+              await widget.onStop(item);
+              if (mounted) setState(() {});
+            } : null,
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class GamesPage extends StatefulWidget {
   final VoidCallback onWin;
-  final Future<void> Function(String) sayText;
+  final Future<void> Function(LearnItem) sayWord;
 
-  const GamesPage({super.key, required this.onWin, required this.sayText});
+  const GamesPage({super.key, required this.onWin, required this.sayWord});
 
   @override
   State<GamesPage> createState() => _GamesPageState();
@@ -833,6 +947,7 @@ class _GamesPageState extends State<GamesPage> {
   int countNumber = 3;
   String countEmoji = '⭐';
   String feedback = '';
+  Timer? _prompt;
 
   @override
   void initState() {
@@ -841,6 +956,7 @@ class _GamesPageState extends State<GamesPage> {
   }
 
   void _newQuestion(String type) {
+    _prompt?.cancel();
     final pool = allItems;
     answer = pool[random.nextInt(pool.length)];
     options = [answer];
@@ -856,8 +972,17 @@ class _GamesPageState extends State<GamesPage> {
       feedback = '';
     });
     if (type == 'sound') {
-      Future.delayed(const Duration(milliseconds: 280), () => widget.sayText(answer.ar));
+      final item = answer;
+      _prompt = Timer(const Duration(milliseconds: 280), () {
+        if (mounted && game == 'sound') unawaited(widget.sayWord(item));
+      });
     }
+  }
+
+  @override
+  void dispose() {
+    _prompt?.cancel();
+    super.dispose();
   }
 
   void _check(bool ok) {
@@ -911,7 +1036,7 @@ class _GamesPageState extends State<GamesPage> {
         title: 'اسمع واختر الصورة',
         feedback: feedback,
         onNext: () => _newQuestion('sound'),
-        extraButton: RoundButton(text: 'تشغيل الصوت', icon: '🔊', onTap: () => widget.sayText(answer.ar)),
+        extraButton: RoundButton(text: 'تشغيل الصوت', icon: '🔊', onTap: () { _prompt?.cancel(); unawaited(widget.sayWord(answer)); }),
         child: optionGrid(showNames: false),
       );
 
@@ -929,7 +1054,7 @@ class _GamesPageState extends State<GamesPage> {
             spacing: 10,
             runSpacing: 10,
             alignment: WrapAlignment.center,
-            children: opts.map((n) => BigAction(text: '$n', icon: '🔢', color: const Color(0xffeab308), onTap: () => _check(n == countNumber))).toList(),
+            children: opts.map((n) => BigAction(text: badrDigits(n), icon: '🔢', color: const Color(0xffeab308), onTap: () => _check(n == countNumber))).toList(),
           ),
         ],
       ),
@@ -1229,7 +1354,7 @@ class ProgressCard extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(borderRadius: BorderRadius.circular(28), color: Colors.white.withOpacity(.95), border: Border.all(color: const Color(0xffffd44d), width: 2)),
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [Text(icon, style: const TextStyle(fontSize: 42)), Text('$value', style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, color: Color(0xfff59e0b))), Text(title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w900, color: Color(0xff06285a)))]),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [Text(icon, style: const TextStyle(fontSize: 42)), Directionality(textDirection: TextDirection.ltr, child: Text(badrDigits(value), style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, color: Color(0xfff59e0b)))), Text(title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w900, color: Color(0xff06285a)))]),
     );
   }
 }

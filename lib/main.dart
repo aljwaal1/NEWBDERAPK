@@ -9,6 +9,7 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'pronunciation.dart';
 import 'recording_session.dart';
 
 void main() {
@@ -292,7 +293,7 @@ class _BadrShellState extends State<BadrShell> with WidgetsBindingObserver {
     try { await player.stop(); } catch (_) {}
   }
 
-  Future<void> _say(String text, String locale, double rate, {String? id}) async {
+  Future<void> _say(String text, {required bool arabic, String? id}) async {
     if (recordingSession.phase != RecordingPhase.idle) return;
     final generation = ++speechGeneration;
     bool current() => mounted && !closing && generation == speechGeneration;
@@ -311,30 +312,32 @@ class _BadrShellState extends State<BadrShell> with WidgetsBindingObserver {
         }
       }
       if (!current()) return;
-      final languages = locale == 'ar-JO' ? ['ar-JO', 'ar-SA', 'ar', 'ar-EG'] : ['en-US', 'en-GB', 'en'];
-      for (final language in languages) {
-        if (!current()) return;
-        try {
-          final result = await tts.setLanguage(language);
-          if (!current()) return;
-          if (result != 1 && result != true) continue;
-          await tts.setSpeechRate(rate);
-          if (current()) await tts.speak(text);
-          return;
-        } catch (_) {}
-      }
-      if (current()) _message('نطق هذه اللغة غير متاح على الجهاز');
+      final played = await playBadrTts(
+        text,
+        arabic: arabic,
+        current: current,
+        invoke: (method, argument) async => switch (method) {
+          'setLanguage' => await tts.setLanguage(argument as String),
+          'setSpeechRate' => await tts.setSpeechRate(argument as double),
+          'speak' => await tts.speak(argument as String),
+          _ => null,
+        },
+      );
+      if (!played && current()) _message('نطق هذه اللغة غير متاح على الجهاز');
     } catch (_) {
       if (current()) _message('تعذر تشغيل الصوت');
     }
   }
 
   Future<void> speakArabic(LearnItem item) =>
-      _say('${item.ar}. ${item.hint}', 'ar-JO', 0.52, id: item.id);
+      _say(badrArabicLesson(item.id, item.ar, item.hint), arabic: true, id: item.id);
 
-  Future<void> speakEnglish(LearnItem item) => _say(item.en, 'en-US', 0.42);
+  Future<void> speakQuizWord(LearnItem item) =>
+      _say(badrArabicWord(item.id, item.ar), arabic: true, id: item.id);
 
-  Future<void> sayText(String text) => _say(text, 'ar-JO', 0.52);
+  Future<void> speakEnglish(LearnItem item) => _say(item.en, arabic: false);
+
+  Future<void> sayText(String text) => _say(text, arabic: true);
 
   Future<void> startRecording(LearnItem item) async {
     if (recordingSession.phase != RecordingPhase.idle) return;
@@ -458,7 +461,7 @@ class _BadrShellState extends State<BadrShell> with WidgetsBindingObserver {
         onStop: stopRecording,
         onLearned: markLearned,
       ),
-      GamesPage(onWin: winGame, sayText: sayText),
+      GamesPage(onWin: winGame, sayWord: speakQuizWord),
       StoriesPage(sayText: sayText),
       ProgressPage(
         stars: stars,
@@ -483,7 +486,11 @@ class _BadrShellState extends State<BadrShell> with WidgetsBindingObserver {
         child: NavigationBar(
           height: 76,
           selectedIndex: tab,
-          onDestinationSelected: (value) => setState(() => tab = value),
+          onDestinationSelected: (value) {
+            if (value == tab) return;
+            unawaited(_quiet());
+            setState(() => tab = value);
+          },
           destinations: const [
             NavigationDestination(icon: Text('🏰', style: TextStyle(fontSize: 24)), label: 'الرئيسية'),
             NavigationDestination(icon: Text('🗺️', style: TextStyle(fontSize: 24)), label: 'العوالم'),
@@ -540,11 +547,11 @@ class HomePage extends StatelessWidget {
       children: [
         Row(
           children: [
-            StatPill('⭐ $stars'),
+            StatPill('⭐ ${badrDigits(stars)}'),
             const SizedBox(width: 8),
-            StatPill('📚 $learned'),
+            StatPill('📚 ${badrDigits(learned)}'),
             const SizedBox(width: 8),
-            StatPill('🎙️ $recorded'),
+            StatPill('🎙️ ${badrDigits(recorded)}'),
           ],
         ),
         const SizedBox(height: 14),
@@ -924,9 +931,9 @@ class _ItemPageState extends State<ItemPage> {
 
 class GamesPage extends StatefulWidget {
   final VoidCallback onWin;
-  final Future<void> Function(String) sayText;
+  final Future<void> Function(LearnItem) sayWord;
 
-  const GamesPage({super.key, required this.onWin, required this.sayText});
+  const GamesPage({super.key, required this.onWin, required this.sayWord});
 
   @override
   State<GamesPage> createState() => _GamesPageState();
@@ -940,6 +947,7 @@ class _GamesPageState extends State<GamesPage> {
   int countNumber = 3;
   String countEmoji = '⭐';
   String feedback = '';
+  Timer? _prompt;
 
   @override
   void initState() {
@@ -948,6 +956,7 @@ class _GamesPageState extends State<GamesPage> {
   }
 
   void _newQuestion(String type) {
+    _prompt?.cancel();
     final pool = allItems;
     answer = pool[random.nextInt(pool.length)];
     options = [answer];
@@ -963,8 +972,17 @@ class _GamesPageState extends State<GamesPage> {
       feedback = '';
     });
     if (type == 'sound') {
-      Future.delayed(const Duration(milliseconds: 280), () => widget.sayText(answer.ar));
+      final item = answer;
+      _prompt = Timer(const Duration(milliseconds: 280), () {
+        if (mounted && game == 'sound') unawaited(widget.sayWord(item));
+      });
     }
+  }
+
+  @override
+  void dispose() {
+    _prompt?.cancel();
+    super.dispose();
   }
 
   void _check(bool ok) {
@@ -1018,7 +1036,7 @@ class _GamesPageState extends State<GamesPage> {
         title: 'اسمع واختر الصورة',
         feedback: feedback,
         onNext: () => _newQuestion('sound'),
-        extraButton: RoundButton(text: 'تشغيل الصوت', icon: '🔊', onTap: () => widget.sayText(answer.ar)),
+        extraButton: RoundButton(text: 'تشغيل الصوت', icon: '🔊', onTap: () { _prompt?.cancel(); unawaited(widget.sayWord(answer)); }),
         child: optionGrid(showNames: false),
       );
 
@@ -1036,7 +1054,7 @@ class _GamesPageState extends State<GamesPage> {
             spacing: 10,
             runSpacing: 10,
             alignment: WrapAlignment.center,
-            children: opts.map((n) => BigAction(text: '$n', icon: '🔢', color: const Color(0xffeab308), onTap: () => _check(n == countNumber))).toList(),
+            children: opts.map((n) => BigAction(text: badrDigits(n), icon: '🔢', color: const Color(0xffeab308), onTap: () => _check(n == countNumber))).toList(),
           ),
         ],
       ),
@@ -1336,7 +1354,7 @@ class ProgressCard extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(borderRadius: BorderRadius.circular(28), color: Colors.white.withOpacity(.95), border: Border.all(color: const Color(0xffffd44d), width: 2)),
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [Text(icon, style: const TextStyle(fontSize: 42)), Text('$value', style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, color: Color(0xfff59e0b))), Text(title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w900, color: Color(0xff06285a)))]),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [Text(icon, style: const TextStyle(fontSize: 42)), Directionality(textDirection: TextDirection.ltr, child: Text(badrDigits(value), style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, color: Color(0xfff59e0b)))), Text(title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w900, color: Color(0xff06285a)))]),
     );
   }
 }

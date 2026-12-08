@@ -125,8 +125,9 @@ void main() {
     expect(tester.widget<FilledButton>(pending).onPressed, isNull);
     phase.value = RecordingPhase.recording;
     await tester.pump();
-    final stop = find.textContaining('إيقاف وحفظ');
-    await tester.ensureVisible(stop);
+    final stop = find.widgetWithText(FilledButton, '⏹️ إيقاف وحفظ');
+    expect(tester.getBottomRight(stop).dy, lessThanOrEqualTo(680));
+    expect(tester.getTopLeft(stop).dy, greaterThanOrEqualTo(0));
     await tester.tap(stop);
     await tester.pump();
     expect(stops, 1);

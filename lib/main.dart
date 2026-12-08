@@ -826,6 +826,7 @@ class _ItemPageState extends State<ItemPage> {
   Widget _buildLesson(BuildContext context, LearnItem item, Color color, RecordingPhase phase) {
     final busy = phase != RecordingPhase.idle;
     return Scaffold(
+      bottomNavigationBar: busy ? _recordingBar(item, phase) : null,
       body: BadrBackground(
         child: SafeArea(
           child: ListView(
@@ -866,25 +867,13 @@ class _ItemPageState extends State<ItemPage> {
                       children: [
                         BigAction(text: 'نطق عربي', icon: '🔊', color: const Color(0xff16a34a), onTap: busy ? null : () => widget.onArabic(item)),
                         BigAction(text: 'English', icon: '🇬🇧', color: const Color(0xff0284c7), onTap: busy ? null : () => widget.onEnglish(item)),
-                        BigAction(
-                          text: switch (phase) {
-                            RecordingPhase.idle => 'تسجيل صوتي',
-                            RecordingPhase.starting => 'جارٍ فتح الميكروفون…',
-                            RecordingPhase.recording => 'إيقاف وحفظ',
-                            RecordingPhase.saving => 'جارٍ حفظ التسجيل…',
-                            RecordingPhase.cancelling => 'جارٍ إلغاء التسجيل…',
-                          },
-                          icon: phase == RecordingPhase.recording ? '⏹️' : '🎙️',
-                          color: const Color(0xffa72966),
-                          onTap: switch (phase) {
-                            RecordingPhase.idle => () => widget.onRecord(item),
-                            RecordingPhase.recording => () async {
-                              await widget.onStop(item);
-                              if (mounted) setState(() {});
-                            },
-                            _ => null,
-                          },
-                        ),
+                        if (!busy)
+                          BigAction(
+                            text: 'تسجيل صوتي',
+                            icon: '🎙️',
+                            color: const Color(0xffa72966),
+                            onTap: () => widget.onRecord(item),
+                          ),
                         BigAction(text: widget.learned ? 'تم التعلم' : 'تعلمت', icon: widget.learned ? '✅' : '⭐', color: const Color(0xffeab308), onTap: () => widget.onLearned(item)),
                       ],
                     ),
@@ -898,6 +887,34 @@ class _ItemPageState extends State<ItemPage> {
                 text: 'سجل الكلمة بصوتك مرة واحدة، وبعدها سيستخدم التطبيق التسجيل بدل نطق الجهاز.',
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+  Widget _recordingBar(LearnItem item, RecordingPhase phase) {
+    final label = switch (phase) {
+      RecordingPhase.idle => 'تسجيل صوتي',
+      RecordingPhase.starting => 'جارٍ فتح الميكروفون…',
+      RecordingPhase.recording => 'إيقاف وحفظ',
+      RecordingPhase.saving => 'جارٍ حفظ التسجيل…',
+      RecordingPhase.cancelling => 'جارٍ إلغاء التسجيل…',
+    };
+    return Material(
+      color: const Color(0xfffff9ec),
+      child: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+        child: Semantics(
+          liveRegion: true,
+          child: BigAction(
+            text: label,
+            icon: phase == RecordingPhase.recording ? '⏹️' : '🎙️',
+            color: const Color(0xffa72966),
+            onTap: phase == RecordingPhase.recording ? () async {
+              await widget.onStop(item);
+              if (mounted) setState(() {});
+            } : null,
           ),
         ),
       ),
